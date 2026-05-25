@@ -1,6 +1,9 @@
 // Investment Clash - Client Logic
 
-const socket = io();
+const socket = io({
+  transports: ['websocket']
+});
+
 
 // 監聽伺服器連線狀態，方便除錯與提示玩家
 socket.on('connect', () => {
