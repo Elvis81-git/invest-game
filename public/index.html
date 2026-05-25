@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>金融風暴：多人投資大亨 | Investment Clash</title>
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&family=Noto+Sans+TC:wght@400;500;700;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <!-- Style Link -->
+  <link rel="stylesheet" href="style.css">
+  <!-- Socket.io client -->
+  <script src="/socket.io/socket.io.js"></script>
+</head>
+<body>
+
+  <!-- Background Glowing Orbs for premium look -->
+  <div class="glow-orb orb-1"></div>
+  <div class="glow-orb orb-2"></div>
+  <div class="glow-orb orb-3"></div>
+
+  <!-- Notification Banner -->
+  <div id="notification" class="notification-toast hidden"></div>
+
+  <div class="app-container">
+    
+    <!-- LOBBY SCREEN -->
+    <div id="lobby-screen" class="glass-panel active">
+      <div class="logo-container">
+        <h1 class="logo-text">INVESTMENT CLASH</h1>
+        <p class="logo-sub">金融大亨：多人聯機回合制投資賽</p>
+      </div>
+
+      <div class="lobby-card-grid">
+        <!-- Join / Create Panel -->
+        <div id="lobby-form-panel" class="lobby-form-panel">
+          <h2 class="section-title">玩家登入</h2>
+          
+          <div class="input-group">
+            <label for="username-input">你的暱稱</label>
+            <input type="text" id="username-input" placeholder="輸入暱稱 (最多8字)" maxlength="8">
+          </div>
+
+          <div class="divider"><span>進入現有房間</span></div>
+
+          <div class="input-group">
+            <label for="room-code-input">房間代碼</label>
+            <input type="text" id="room-code-input" placeholder="例如: ABCD" maxlength="4" style="text-transform: uppercase;">
+          </div>
+
+          <button id="btn-join-room" class="btn btn-primary btn-block">加入房間</button>
+
+          <div class="divider"><span>或者</span></div>
+
+          <button id="btn-show-create" class="btn btn-secondary btn-block">創建新房間</button>
+        </div>
+
+        <!-- Create Game Settings Panel (Hidden by default, shown on btn-show-create click) -->
+        <div id="create-settings-panel" class="lobby-settings-panel hidden">
+          <h2 class="section-title">自訂房間設定</h2>
+          
+          <div class="input-group">
+            <label for="target-networth-select">目標淨資產 (勝出條件)</label>
+            <select id="target-networth-select">
+              <option value="500000">$500,000 (快速賽)</option>
+              <option value="1000000" selected>$1,000,000 (標準賽)</option>
+              <option value="2000000">$2,000,000 (馬拉松賽)</option>
+              <option value="5000000">$5,000,000 (巴菲特賽)</option>
+            </select>
+          </div>
+
+          <div class="input-group">
+            <label for="max-rounds-select">回合上限</label>
+            <select id="max-rounds-select">
+              <option value="10">10 回合</option>
+              <option value="15" selected>15 回合</option>
+              <option value="20">20 回合</option>
+              <option value="30">30 回合</option>
+            </select>
+          </div>
+
+          <div class="input-group">
+            <label for="turn-duration-select">每回合時間限制</label>
+            <select id="turn-duration-select">
+              <option value="30">30 秒 (超快速)</option>
+              <option value="45" selected>45 秒 (適中)</option>
+              <option value="60">60 秒 (慢速)</option>
+              <option value="90">90 秒 (策略討論)</option>
+            </select>
+          </div>
+
+          <button id="btn-confirm-create" class="btn btn-accent btn-block">確認創建並進入</button>
+          <button id="btn-cancel-create" class="btn btn-text btn-block">返回加入房間</button>
+        </div>
+
+        <!-- Waiting Room Player List (Shown after joining/creating) -->
+        <div id="waiting-room-panel" class="waiting-room-panel hidden">
+          <h2 class="section-title">房間大廳: <span id="room-code-display" class="highlight-text">----</span></h2>
+          <p class="subtitle">將房間代碼分享給好友，一起加入投資對決！</p>
+          
+          <div class="player-list-container">
+            <h3>已加入玩家 (<span id="player-count">0</span>/8)</h3>
+            <ul id="lobby-player-list" class="lobby-player-list">
+              <!-- Dynamically populated -->
+            </ul>
+          </div>
+
+          <div class="settings-summary">
+            <p>🎯 目標金額：<span id="summary-target">$1,000,000</span></p>
+            <p>⏳ 回合上限：<span id="summary-rounds">15 回合</span></p>
+            <p>⏱️ 回合限時：<span id="summary-timer">45 秒</span></p>
+          </div>
+
+          <button id="btn-start-game" class="btn btn-primary btn-block btn-pulse hidden">開始遊戲</button>
+          <p id="wait-host-msg" class="wait-msg">等待房主開始遊戲...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- MAIN GAME SCREEN -->
+    <div id="game-screen" class="game-layout hidden">
+      
+      <!-- TOP STATUS BAR -->
+      <header class="game-header glass-panel">
+        <div class="header-left">
+          <span class="logo-small">INVESTMENT CLASH</span>
+          <div class="room-tag">房間: <span id="game-room-code">ABCD</span></div>
+        </div>
+
+        <!-- Active event banner -->
+        <div id="active-event-card" class="event-banner flex-1">
+          <span class="event-tag">當前事件</span>
+          <div class="event-info">
+            <span id="event-name" class="event-name">正常市場狀態</span>
+            <span id="event-desc" class="event-desc">市場無重大變故，價格隨交易與常態波動調整。</span>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <div class="turn-counter">回合 <span id="current-round-number">1</span>/<span id="max-rounds-number">15</span></div>
+          <div class="timer-box" id="timer-box">
+            <svg class="timer-svg" viewBox="0 0 36 36">
+              <path class="timer-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+              <path id="timer-progress" class="timer-progress" stroke-dasharray="100, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+            </svg>
+            <span id="timer-text" class="timer-text">45</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- GAME BODY -->
+      <main class="game-body-grid">
+        
+        <!-- LEFT PANEL: LEADERBOARD -->
+        <section class="game-sidebar glass-panel">
+          <h2 class="sidebar-title">富豪排行榜</h2>
+          <div class="leaderboard-container" id="leaderboard-list">
+            <!-- Dynamically populated players -->
+          </div>
+
+          <div class="my-status-card">
+            <div class="my-status-header">
+              <span id="my-name">我的姓名</span>
+              <span class="my-badge">玩家本人</span>
+            </div>
+            <div class="status-metric">
+              <span class="metric-label">淨資產 (Net Worth)</span>
+              <span class="metric-val text-accent" id="my-net-worth">$100,000</span>
+            </div>
+            <div class="status-metric">
+              <span class="metric-label">可用現金 (Cash)</span>
+              <span class="metric-val text-primary" id="my-cash">$100,000</span>
+            </div>
+            <div class="status-sub-grid">
+              <div>
+                <span class="label-mini">保險護盾</span>
+                <span class="val-mini" id="my-shields">🛡️ 0</span>
+              </div>
+              <div>
+                <span class="label-mini">被凍結資產</span>
+                <span class="val-mini text-danger" id="my-freezes">無</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- CENTER PANEL: MARKET BOARD & CHART -->
+        <section class="game-center">
+          <!-- Asset Table -->
+          <div id="market-board-panel" class="market-board glass-panel">
+            <div class="panel-header-row">
+              <h2 class="panel-title">資產行情看板</h2>
+              <button id="btn-toggle-market-zoom" class="btn btn-secondary btn-zoom">🗖 放大看板</button>
+            </div>
+            <div class="table-wrapper">
+              <table class="market-table">
+                <thead>
+                  <tr>
+                    <th>資產名稱</th>
+                    <th>當前市價</th>
+                    <th>漲跌幅</th>
+                    <th>持有數量</th>
+                    <th>持有總值</th>
+                    <th style="width: 320px;">交易指令 (本回合)</th>
+                  </tr>
+                </thead>
+                <tbody id="market-tbody">
+                  <!-- Dynamically populated -->
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Price Trend Chart -->
+          <div id="chart-container-panel" class="chart-container glass-panel">
+            <div class="chart-header">
+              <div class="chart-title-group">
+                <h2 class="panel-title" style="margin-bottom:0;">走勢圖分析: <span id="chart-asset-name" class="text-accent">科技巨頭 (Stock A)</span></h2>
+                <div class="chart-legend" style="margin-top:4px;">
+                  <span class="legend-color-dot"></span> 價格歷史 (圓點表示回合結算價)
+                </div>
+              </div>
+              <button id="btn-toggle-chart-zoom" class="btn btn-secondary btn-zoom">🗖 放大走勢</button>
+            </div>
+            <div class="chart-wrapper">
+              <canvas id="price-chart" height="170"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT PANEL: SABOTAGE & CARDS STORE -->
+        <section class="game-cards-panel glass-panel">
+          <div class="tab-header">
+            <button id="tab-shop-btn" class="card-tab-btn active">道具卡牌商店</button>
+            <button id="tab-inventory-btn" class="card-tab-btn">我的卡包 (<span id="inventory-count">0</span>)</button>
+          </div>
+
+          <!-- Cards Shop -->
+          <div id="cards-shop-view" class="card-tab-content active-content">
+            <p class="panel-desc">花費可用現金購買卡牌。購買後立即存入卡包，下一回合可使用。</p>
+            <div class="cards-grid" id="cards-shop-container">
+              <!-- Dynamically populated -->
+            </div>
+          </div>
+
+          <!-- Cards Inventory & Usage -->
+          <div id="cards-inventory-view" class="card-tab-content">
+            <div class="inventory-usage-grid">
+              <div class="inventory-list" id="inventory-container">
+                <!-- Dynamically populated -->
+              </div>
+              
+              <!-- Card Playing target controls -->
+              <div class="card-target-panel" id="card-play-panel">
+                <h3 class="panel-subtitle">發動卡牌指令</h3>
+                <div class="card-selected-display" id="selected-card-name">請選擇一張卡牌</div>
+                <div class="card-selected-desc" id="selected-card-desc">-</div>
+                
+                <div class="target-controls hidden" id="target-player-control">
+                  <label for="target-player-select">選擇目標玩家:</label>
+                  <select id="target-player-select" class="target-select">
+                    <!-- Populated dynamically -->
+                  </select>
+                </div>
+
+                <div class="target-controls hidden" id="target-asset-control">
+                  <label for="target-asset-select">選擇標的資產:</label>
+                  <select id="target-asset-select" class="target-select">
+                    <option value="StockA">科技巨頭 (Stock A)</option>
+                    <option value="StockB">藍籌權值 (Stock B)</option>
+                    <option value="StockC">民生公用 (Stock C)</option>
+                    <option value="Gold">避險黃金 (Gold)</option>
+                    <option value="Oil">原油期貨 (Oil)</option>
+                    <option value="RealEstate">精華地段房產 (Real Estate)</option>
+                  </select>
+                </div>
+
+                <button id="btn-play-card" class="btn btn-accent btn-block" disabled>確認發動卡牌</button>
+                <div id="insider-result" class="insider-info-box hidden">
+                  <strong>🔮 內線交易情報：</strong>
+                  <p id="insider-text">下一回合將會發生...</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- BOTTOM CONTROL BAR & LOGS -->
+      <footer class="game-footer">
+        <!-- LOGS -->
+        <div class="logs-panel glass-panel">
+          <h3 class="panel-subtitle">回合事件與交易歷史</h3>
+          <div class="logs-container" id="logs-container">
+            <div class="log-item system">👉 遊戲已開始。請在倒數結束前做好投資規劃，並點擊「鎖定決策」。</div>
+          </div>
+        </div>
+
+        <!-- ACTION CONTROLS -->
+        <div class="action-panel glass-panel">
+          <div class="pending-summary">
+            <div class="summary-item">
+              <span class="label">本回合擬買入：</span>
+              <span id="pending-buy-cost" class="val text-danger">+$0</span>
+            </div>
+            <div class="summary-item">
+              <span class="label">本回合擬賣出：</span>
+              <span id="pending-sell-income" class="val text-success">+$0</span>
+            </div>
+            <div class="summary-item total-summary">
+              <span class="label">預估剩餘現金：</span>
+              <span id="projected-cash" class="val text-primary">$100,000</span>
+            </div>
+          </div>
+
+          <div class="action-buttons">
+            <button id="btn-reset-actions" class="btn btn-secondary">重設所有決策</button>
+            <button id="btn-lock-turn" class="btn btn-primary btn-pulse">鎖定本回合決策</button>
+            <div id="locked-msg" class="locked-indicator hidden">
+              <span class="spinner"></span> 等待其他玩家鎖定...
+            </div>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- GAME OVER OVERLAY -->
+    <div id="gameover-screen" class="gameover-overlay hidden">
+      <div class="gameover-card glass-panel">
+        <h1 class="gameover-title">🏆 遊戲結束 🏆</h1>
+        
+        <div class="winner-announcement">
+          <h2>最後贏家</h2>
+          <div id="winner-list" class="winner-list">
+            <!-- Dynamically populated -->
+          </div>
+        </div>
+
+        <div class="final-rankings-container">
+          <h3>全部玩家結算金額</h3>
+          <div class="final-table-wrapper">
+            <table class="final-table">
+              <thead>
+                <tr>
+                  <th>排名</th>
+                  <th>玩家名稱</th>
+                  <th>最終淨資產</th>
+                  <th>現金餘額</th>
+                  <th>資產結構 (主要)</th>
+                </tr>
+              </thead>
+              <tbody id="final-rankings-tbody">
+                <!-- Dynamically populated -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="gameover-logs-panel">
+          <h3>完整的遊戲歷史紀錄</h3>
+          <div class="gameover-logs-container" id="gameover-logs-container">
+            <!-- Dynamically populated logs -->
+          </div>
+        </div>
+
+        <button id="btn-return-lobby" class="btn btn-primary">返回遊戲大廳</button>
+      </div>
+    </div>
+
+  </div>
+
+  <script src="game.js"></script>
+</body>
+</html>
