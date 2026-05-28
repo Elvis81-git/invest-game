@@ -4,7 +4,6 @@ const socket = io({
   transports: ['websocket']
 });
 
-
 // 監聽伺服器連線狀態，方便除錯與提示玩家
 socket.on('connect', () => {
   console.log('Successfully connected to game server.');
@@ -38,7 +37,7 @@ const CARD_DATA = {
   rumor: { name: '謠言卡', cost: 4000, desc: '使指定股票在下一回合價格大跌 25%。', requiresTargetPlayer: false, requiresTargetAsset: true },
   pump: { name: '拉抬股價卡', cost: 6000, desc: '使指定股票在下一回合價格上漲 20%。', requiresTargetPlayer: false, requiresTargetAsset: true },
   freeze: { name: '交易凍結卡', cost: 7000, desc: '凍結目標玩家，使其下一回合無法買賣指定資產。', requiresTargetPlayer: true, requiresTargetAsset: true },
-  insider: { name: '內線交易卡', cost: 3000, desc: '提前得知下一回合將發生的隨機事件。', requiresTargetPlayer: false, requiresTargetAsset: false },
+  insider: { name: '內線交易卡', cost: 3000, desc: '提前得知下一回合將發生的隨機事件（65%機率準確，35%機率獲得假消息或相反情報）。', requiresTargetPlayer: false, requiresTargetAsset: false },
   shield: { name: '保險護盾卡', cost: 5000, desc: '自動抵擋一次惡意攻擊，或免除一次負面事件的資產損失（購買時立即生效）。', requiresTargetPlayer: false, requiresTargetAsset: false }
 };
 
@@ -408,6 +407,11 @@ socket.on('timer_update', ({ timeRemaining }) => {
   }
 });
 
+// Sync rival details on leaderboard updates
+socket.on('leaderboard_updated', ({ players }) => {
+  updateLeaderboard(players);
+});
+
 // ==========================================
 // LEADERBOARD & INTERACTION TARGETS
 // ==========================================
@@ -433,6 +437,17 @@ function updateLeaderboard(players) {
     const nameSpan = document.createElement('span');
     nameSpan.className = 'player-name-lbl';
     nameSpan.innerText = p.name;
+    
+    if (!isSelf) {
+      nameSpan.classList.add('clickable-name');
+      nameSpan.style.cursor = 'pointer';
+      nameSpan.style.textDecoration = 'underline';
+      nameSpan.style.color = '#38bdf8';
+      nameSpan.addEventListener('click', (e) => {
+        e.stopPropagation();
+        showPlayerAssetsModal(p.id);
+      });
+    }
     
     // Add shields count next to player name
     if (p.shieldCount > 0) {
@@ -1002,6 +1017,138 @@ function disableTradingInputs(disabled) {
   document.querySelectorAll('.btn-trade-action').forEach(btn => btn.disabled = disabled);
   document.querySelectorAll('.btn-buy-card').forEach(btn => btn.disabled = disabled);
   btnPlayCard.disabled = disabled || (selectedInventoryCardType === null);
+}
+
+// ==========================================
+// PLAYER ASSETS MODAL
+// ==========================================
+const playerAssetsModal = document.getElementById('player-assets-modal');
+const modalPlayerName = document.getElementById('modal-player-name');
+const modalPlayerNetworth = document.getElementById('modal-player-networth');
+const modalPlayerCash = document.getElementById('modal-player-cash');
+const modalAssetsTbody = document.getElementById('modal-assets-tbody');
+const modalAttackButtons = document.getElementById('modal-attack-buttons');
+const btnCloseAssetsModal = document.getElementById('btn-close-assets-modal');
+
+btnCloseAssetsModal.addEventListener('click', closeAssetsModal);
+playerAssetsModal.addEventListener('click', (e) => {
+  if (e.target === playerAssetsModal) {
+    closeAssetsModal();
+  }
+});
+
+function closeAssetsModal() {
+  playerAssetsModal.classList.add('hidden');
+}
+
+function showPlayerAssetsModal(targetPlayerId) {
+  const targetPlayer = localState.activePlayers.find(p => p.id === targetPlayerId);
+  if (!targetPlayer) return;
+
+  modalPlayerName.innerText = targetPlayer.name;
+  modalPlayerNetworth.innerText = `總淨資產: ${formatMoney(targetPlayer.netWorth)}`;
+
+  // Populate assets table with percentages (allocation)
+  modalAssetsTbody.innerHTML = '';
+  const total = targetPlayer.netWorth || 1; // prevent division by zero
+
+  // 1. Cash allocation
+  const cashPct = Math.max(0, Math.min(100, Math.round((targetPlayer.cash / total) * 100)));
+  const cashTr = document.createElement('tr');
+  cashTr.innerHTML = `
+    <td><strong>💵 現金與定存</strong></td>
+    <td class="text-accent" style="font-weight:700;">${cashPct}%</td>
+    <td>
+      <div style="background: rgba(255,255,255,0.08); width: 100px; height: 8px; border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle;">
+        <div style="background: #10b981; width: ${cashPct}%; height: 100%;"></div>
+      </div>
+    </td>
+  `;
+  modalAssetsTbody.appendChild(cashTr);
+
+  // 2. Speculative Assets allocation
+  const colorsMap = {
+    StockA: '#38bdf8', // light blue
+    StockB: '#818cf8', // indigo
+    StockC: '#34d399', // emerald
+    Gold: '#fbbf24',   // amber
+    Oil: '#f87171',    // red
+    RealEstate: '#c084fc' // purple
+  };
+
+  for (const assetKey in ASSET_NAMES) {
+    const qty = targetPlayer.assets[assetKey] || 0;
+    const price = localState.marketPrices[assetKey] || 0;
+    const value = qty * price;
+    const pct = Math.max(0, Math.min(100, Math.round((value / total) * 100)));
+    const color = colorsMap[assetKey] || '#a3a3a3';
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${ASSET_NAMES[assetKey]}</td>
+      <td class="text-accent" style="font-weight:700;">${pct}%</td>
+      <td>
+        <div style="background: rgba(255,255,255,0.08); width: 100px; height: 8px; border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle;">
+          <div style="background: ${color}; width: ${pct}%; height: 100%;"></div>
+        </div>
+      </td>
+    `;
+    modalAssetsTbody.appendChild(tr);
+  }
+
+  // Populate attack buttons based on localState.cards
+  modalAttackButtons.innerHTML = '';
+  
+  const attackCards = [
+    { type: 'hacker', name: '駭客入侵卡', emoji: '⚡', costMsg: '竊取對手10%現金' },
+    { type: 'tax_audit', name: '查稅申報卡', emoji: '⚖️', costMsg: '課徵對手總資產5%稅金' },
+    { type: 'freeze', name: '交易凍結卡', emoji: '❄️', costMsg: '凍結下一輪資產交易' }
+  ];
+
+  let hasAttackCards = false;
+
+  attackCards.forEach(c => {
+    const qty = localState.cards[c.type] || 0;
+    if (qty > 0) {
+      hasAttackCards = true;
+      const btn = document.createElement('button');
+      btn.className = 'btn-attack';
+      btn.disabled = localState.locked;
+      btn.innerHTML = `
+        <span>${c.emoji} 發動【${c.name}】 (持有: ${qty})</span>
+        <span class="card-cost">${c.costMsg}</span>
+      `;
+      btn.addEventListener('click', () => {
+        closeAssetsModal();
+        selectCardForPlaying(c.type);
+        // Switch tab to Card Inventory
+        tabInventoryBtn.click();
+        
+        // Auto select this player in the target selector
+        targetPlayerSelect.value = targetPlayerId;
+        // Trigger select change logic if any
+        targetPlayerSelect.dispatchEvent(new Event('change'));
+      });
+      modalAttackButtons.appendChild(btn);
+    }
+  });
+
+  if (!hasAttackCards) {
+    const tip = document.createElement('div');
+    tip.className = 'no-attack-cards-tip';
+    tip.innerHTML = `
+      <span>您目前沒有可用於攻擊此玩家的卡牌（駭客卡、查稅卡或凍結卡）。</span>
+      <button id="modal-btn-go-shop" class="btn btn-secondary btn-sm" style="margin-top: 4px;">前往卡牌商店購買</button>
+    `;
+    modalAttackButtons.appendChild(tip);
+    
+    document.getElementById('modal-btn-go-shop').addEventListener('click', () => {
+      closeAssetsModal();
+      tabShopBtn.click();
+    });
+  }
+
+  playerAssetsModal.classList.remove('hidden');
 }
 
 // ==========================================

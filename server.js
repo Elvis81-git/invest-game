@@ -37,7 +37,7 @@ const CARDS = {
   rumor: { name: '謠言卡', cost: 4000, description: '使指定股票在下一回合價格大跌 25%。' },
   pump: { name: '拉抬股價卡', cost: 6000, description: '使指定股票在下一回合價格上漲 20%。' },
   freeze: { name: '交易凍結卡', cost: 7000, description: '凍結目標玩家，使其下一回合無法買賣指定資產。' },
-  insider: { name: '內線交易卡', cost: 3000, description: '提前得知下一回合即將發生的隨機事件。' },
+  insider: { name: '內線交易卡', cost: 3000, description: '提前得知下一回合即將發生的隨機事件（65%機率準確，35%機率獲得假消息或相反情報）。' },
   shield: { name: '保險護盾卡', cost: 5000, description: '獲得一個護盾，可自動抵擋一次惡意攻擊，或免除一次負面事件的資產損失。' }
 };
 
@@ -456,6 +456,41 @@ function resolveTurn(roomCode) {
     
     // Recalculate Net Worth with NEW prices
     player.netWorth = calculateNetWorth(player, nextPrices);
+
+    // --- ALL-IN / Concentration Penalty Check ---
+    let maxConcentratedAssetKey = null;
+    let maxConcentrationPct = 0;
+    let maxConcentratedValue = 0;
+
+    for (const assetKey in ASSETS) {
+      const val = player.assets[assetKey] * nextPrices[assetKey];
+      const pct = player.netWorth > 0 ? (val / player.netWorth) : 0;
+      if (pct > maxConcentrationPct) {
+        maxConcentrationPct = pct;
+        maxConcentratedAssetKey = assetKey;
+        maxConcentratedValue = val;
+      }
+    }
+
+    // If a single speculative asset occupies >= 80% of their net worth
+    if (maxConcentrationPct >= 0.80 && maxConcentratedAssetKey) {
+      const penalty = Math.round(maxConcentratedValue * 0.08); // 8% penalty on concentrated asset value
+      player.cash -= penalty;
+      roundLogs.push(`⚠️ [風險警告] 偵測到 ${player.name} 的資產過度集中於 ${ASSETS[maxConcentratedAssetKey].name}（佔比達 ${Math.round(maxConcentrationPct * 100)}%），違反分散風險原則。扣除 8% 的「集中度風險管理費」共 $${penalty.toLocaleString()}。`);
+
+      if (player.cash < 0) {
+        const deficit = -player.cash;
+        const unitsNeeded = Math.ceil(deficit / nextPrices[maxConcentratedAssetKey]);
+        const actualDeducted = Math.min(player.assets[maxConcentratedAssetKey], unitsNeeded);
+        player.assets[maxConcentratedAssetKey] -= actualDeducted;
+        player.cash += actualDeducted * nextPrices[maxConcentratedAssetKey];
+        roundLogs.push(`💸 [強制平倉] 因現金不足支付風險費，${player.name} 的 ${ASSETS[maxConcentratedAssetKey].name} 被強制變賣 ${actualDeducted} 單位。`);
+      }
+      
+      // Recalculate Net Worth again after penalty and potential liquidation
+      player.netWorth = calculateNetWorth(player, nextPrices);
+    }
+    // ---------------------------------------------
   }
 
   // 5. Setup Next Event
@@ -740,7 +775,9 @@ io.on('connection', (socket) => {
         cash: p.cash,
         netWorth: p.netWorth,
         shieldCount: p.shieldCount,
-        locked: p.locked
+        locked: p.locked,
+        assets: p.assets,
+        frozenAssets: p.frozenAssets
       }))
     });
   });
@@ -800,16 +837,41 @@ io.on('connection', (socket) => {
 
     if (player.cards.insider > 0) {
       player.cards.insider--;
-      const nextEventKey = room.events.next;
-      const nextEventName = EVENTS[nextEventKey].name;
-      const nextEventDesc = EVENTS[nextEventKey].desc;
+      
+      const realEventKey = room.events.next;
+      let displayEventKey = realEventKey;
+      let isFake = false;
+
+      // 65% chance of correct forecast, 35% chance of incorrect/opposite fake news
+      if (Math.random() > 0.65) {
+        isFake = true;
+        // Map natural opposites, or fall back to a random other event
+        const opposites = {
+          housing_boom: 'housing_crash',
+          housing_crash: 'housing_boom',
+          financial_crisis: 'tech_breakthrough',
+          tech_breakthrough: 'financial_crisis',
+          normal_market: 'financial_crisis'
+        };
+        
+        let fakeKey = opposites[realEventKey];
+        if (!fakeKey || !EVENTS[fakeKey]) {
+          const allKeys = Object.keys(EVENTS).filter(k => k !== realEventKey);
+          fakeKey = allKeys[Math.floor(Math.random() * allKeys.length)];
+        }
+        displayEventKey = fakeKey;
+      }
+
+      const displayEventName = EVENTS[displayEventKey].name;
+      const displayEventDesc = EVENTS[displayEventKey].desc;
 
       socket.emit('insider_info_revealed', {
         cards: player.cards,
         nextEvent: {
-          key: nextEventKey,
-          name: nextEventName,
-          desc: nextEventDesc
+          key: displayEventKey,
+          name: displayEventName,
+          desc: displayEventDesc,
+          isFake: isFake
         }
       });
     } else {
@@ -850,7 +912,9 @@ io.on('connection', (socket) => {
               cash: p.cash,
               netWorth: p.netWorth,
               shieldCount: p.shieldCount,
-              locked: p.locked
+              locked: p.locked,
+              assets: p.assets,
+              frozenAssets: p.frozenAssets
             }))
           });
 

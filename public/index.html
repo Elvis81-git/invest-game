@@ -368,6 +368,43 @@
       </div>
     </div>
 
+    <!-- Player Assets Details Modal -->
+    <div id="player-assets-modal" class="modal-overlay hidden">
+      <div class="modal-card glass-panel">
+        <div class="modal-header">
+          <h2 class="modal-title">對手資產配置佔比</h2>
+          <button id="btn-close-assets-modal" class="modal-close-btn">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="player-summary">
+            <span class="player-summary-name" id="modal-player-name">-</span>
+            <span class="player-summary-networth" id="modal-player-networth">-</span>
+          </div>
+          <div class="assets-table-wrapper" style="margin-top: 15px;">
+            <table class="assets-table">
+              <thead>
+                <tr>
+                  <th>資產種類</th>
+                  <th>配置佔比</th>
+                  <th>分配圖示</th>
+                </tr>
+              </thead>
+              <tbody id="modal-assets-tbody">
+                <!-- Filled dynamically -->
+              </tbody>
+            </table>
+          </div>
+          
+          <div class="modal-action-section">
+            <h3>⚡ 發動攻擊卡牌指令</h3>
+            <div id="modal-attack-buttons" class="attack-buttons-container">
+              <!-- Filled dynamically -->
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
   </div>
 
   <script src="game.js"></script>
