@@ -2,15 +2,12 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
+const crypto = require('crypto');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: '*',
-    methods: ['GET', 'POST']
-  }
-});
+// Same-origin only: the client is served from this server.
+const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
 
@@ -54,6 +51,84 @@ const EVENTS = {
 
 // Rooms storage
 const rooms = new Map();
+const RECONNECT_GRACE_MS = 2 * 60 * 1000;
+const MAX_LOG_ROUNDS = 50;
+const rateBuckets = new Map(); // ip -> timestamps (create/join)
+
+function rateLimited(socket) {
+  const ip = socket.handshake.address || socket.id;
+  const now = Date.now();
+  const arr = (rateBuckets.get(ip) || []).filter(t => now - t < 60000);
+  arr.push(now);
+  rateBuckets.set(ip, arr);
+  return arr.length > 20; // 20 create/join attempts per minute per IP
+}
+
+function sanitizeName(name, fallback) {
+  const n = typeof name === 'string' ? name.trim().slice(0, 16) : '';
+  return n || fallback;
+}
+
+function clampInt(v, min, max, dflt) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+// Public view: cash/assets are intentionally public (sniping leaders is a
+// designed mechanic). Cards/shop are private and never included here.
+function publicPlayer(p) {
+  return {
+    id: p.id, name: p.name, isHost: p.isHost, connected: !!p.socketId,
+    cash: p.cash, assets: p.assets, shieldCount: p.shieldCount,
+    frozenAssets: p.frozenAssets, netWorth: p.netWorth, locked: p.locked
+  };
+}
+function privatePlayer(p) {
+  return {
+    ...publicPlayer(p), cards: p.cards, shopCards: p.shopCards,
+    boughtCardsThisTurn: p.boughtCardsThisTurn
+  };
+}
+function publicPlayers(room) { return Object.values(room.players).map(publicPlayer); }
+function findPlayerBySocket(room, socketId) {
+  return Object.values(room.players).find(p => p.socketId === socketId) || null;
+}
+function makePlayer(socket, name, isHost) {
+  return {
+    id: crypto.randomBytes(6).toString('hex'),       // public id (safe to share)
+    token: crypto.randomBytes(24).toString('hex'),   // secret reconnect token
+    socketId: socket.id,
+    disconnectTimer: null,
+    name, isHost,
+    cash: STARTING_CASH,
+    assets: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
+    cards: { hacker: 0, property_dump: 0, tax_audit: 0, rumor: 0, pump: 0, freeze: 0, insider: 0, shield: 0 },
+    shieldCount: 0, frozenAssets: [], netWorth: STARTING_CASH, locked: false,
+    shopCards: drawShopCards(), boughtCardsThisTurn: [],
+    turnActions: {
+      buy: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
+      sell: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
+      cardsPlayed: []
+    }
+  };
+}
+// Send an event to every connected player with a personalized payload.
+function emitPersonalized(room, event, build) {
+  for (const p of Object.values(room.players)) {
+    if (p.socketId) io.to(p.socketId).emit(event, build(p));
+  }
+}
+function emitLeaderboard(roomCode, room) {
+  io.to(roomCode).emit('leaderboard_updated', { players: publicPlayers(room) });
+}
+function emitLobbyPlayers(roomCode, room) {
+  io.to(roomCode).emit('room_players_updated', {
+    players: Object.values(room.players).map(p => ({
+      name: p.name, id: p.id, isHost: p.isHost, connected: !!p.socketId
+    }))
+  });
+}
 
 // Helper: Create Room Object
 function createRoom(roomCode, settings = {}) {
@@ -61,10 +136,13 @@ function createRoom(roomCode, settings = {}) {
     code: roomCode,
     status: 'lobby',
     settings: {
-      targetNetWorth: settings.targetNetWorth || 1000000,
-      maxRounds: settings.maxRounds || 15,
-      turnDuration: settings.turnDuration || 45,
+      targetNetWorth: clampInt(settings.targetNetWorth, 150000, 100000000, 1000000),
+      maxRounds: clampInt(settings.maxRounds, 1, 50, 15),
+      turnDuration: clampInt(settings.turnDuration, 10, 300, 45),
     },
+    createdAt: Date.now(),
+    lastActivityAt: Date.now(),
+    gameOverAt: null,
     round: 0,
     players: {},
     market: {
@@ -171,7 +249,6 @@ function resolveTurn(roomCode) {
 
   if (room.turnTimer) clearInterval(room.turnTimer);
 
-  room.round++;
   const currentPrices = { ...room.market.prices };
   const nextPrices = { ...currentPrices };
   const event = room.events.active;
@@ -299,21 +376,21 @@ function resolveTurn(roomCode) {
         break;
 
       case 'rumor':
-        if (!action.targetAsset) break;
+        if (!ASSETS[action.targetAsset]) break;
         roundLogs.push(`⚡ [卡牌] ${action.sourceName} 使用了【謠言卡】抹黑 ${ASSETS[action.targetAsset].name}！`);
         priceMultipliers[action.targetAsset] *= 0.75;
         roundLogs.push(`📉 [市場] 謠言滿天飛！${ASSETS[action.targetAsset].name} 下回合將暴跌 25%！`);
         break;
 
       case 'pump':
-        if (!action.targetAsset) break;
+        if (!ASSETS[action.targetAsset]) break;
         roundLogs.push(`⚡ [卡牌] ${action.sourceName} 使用了【拉抬股價卡】炒作 ${ASSETS[action.targetAsset].name}！`);
         priceMultipliers[action.targetAsset] *= 1.20;
         roundLogs.push(`🚀 [市場] 游資炒作！${ASSETS[action.targetAsset].name} 下回合將暴漲 20%！`);
         break;
 
       case 'freeze':
-        if (!targetPlayer || !action.targetAsset) break;
+        if (!targetPlayer || !ASSETS[action.targetAsset]) break;
         roundLogs.push(`⚡ [卡牌] ${action.sourceName} 使用了【交易凍結卡】限制 ${targetPlayer.name} 的 ${ASSETS[action.targetAsset].name} 交易！`);
         if (targetPlayer.shieldCount > 0) {
           targetPlayer.shieldCount--;
@@ -510,8 +587,10 @@ function resolveTurn(roomCode) {
     };
   }
 
-  // Store logs
+  // Store logs (capped)
   room.logs.push(roundLogs);
+  if (room.logs.length > MAX_LOG_ROUNDS) room.logs = room.logs.slice(-MAX_LOG_ROUNDS);
+  room.lastActivityAt = Date.now();
 
   // 7. Check Victory conditions
   let winners = [];
@@ -529,6 +608,7 @@ function resolveTurn(roomCode) {
 
   if (isGameOver) {
     room.status = 'gameover';
+    room.gameOverAt = Date.now();
     
     // If no one hit target, find the highest net worth player(s)
     if (winners.length === 0) {
@@ -559,25 +639,17 @@ function resolveTurn(roomCode) {
       logs: room.logs
     });
   } else {
-    // Continue next round
-    io.to(roomCode).emit('round_start', {
-      round: room.round + 1,
+    // Continue next round. Only the ACTIVE event is public; the next event
+    // is revealed solely through the insider card. Shop cards are private.
+    room.round++;
+    emitPersonalized(room, 'round_start', (p) => ({
+      round: room.round,
       market: room.market,
-      events: room.events,
-      players: Object.values(room.players).map(p => ({
-        id: p.id,
-        name: p.name,
-        cash: p.cash,
-        assets: p.assets,
-        shieldCount: p.shieldCount,
-        frozenAssets: p.frozenAssets,
-        netWorth: p.netWorth,
-        locked: p.locked,
-        shopCards: p.shopCards,
-        boughtCardsThisTurn: p.boughtCardsThisTurn
-      })),
+      events: { active: room.events.active },
+      players: publicPlayers(room),
+      self: privatePlayer(p),
       logs: roundLogs
-    });
+    }));
 
     // Start timer for the new round
     startTurnTimer(roomCode);
@@ -586,351 +658,274 @@ function resolveTurn(roomCode) {
 
 // Socket.io Connection Logic
 io.on('connection', (socket) => {
-  console.log(`User connected: ${socket.id}`);
-
   // Create Room
-  socket.on('create_room', ({ username, settings }) => {
+  socket.on('create_room', (payload) => {
+    if (rateLimited(socket)) return socket.emit('error_msg', { message: '操作太頻繁，請稍後再試。' });
+    const { username, settings } = payload || {};
     const roomCode = generateRoomCode();
-    const room = createRoom(roomCode, settings);
-    
-    const player = {
-      id: socket.id,
-      name: username || '房主',
-      isHost: true,
-      cash: STARTING_CASH,
-      assets: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
-      cards: { hacker: 0, property_dump: 0, tax_audit: 0, rumor: 0, pump: 0, freeze: 0, insider: 0, shield: 0 },
-      shieldCount: 0,
-      frozenAssets: [],
-      netWorth: STARTING_CASH,
-      locked: false,
-      shopCards: drawShopCards(),
-      boughtCardsThisTurn: [],
-      turnActions: {
-        buy: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
-        sell: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
-        cardsPlayed: []
-      }
-    };
-
-    room.players[socket.id] = player;
+    const room = createRoom(roomCode, settings && typeof settings === 'object' ? settings : {});
+    const player = makePlayer(socket, sanitizeName(username, '房主'), true);
+    room.players[player.id] = player;
     rooms.set(roomCode, room);
-
     socket.join(roomCode);
-    
     socket.emit('room_created', {
-      roomCode,
-      player,
-      settings: room.settings
+      roomCode, player: privatePlayer(player), token: player.token, settings: room.settings
     });
-
-    io.to(roomCode).emit('room_players_updated', {
-      players: Object.values(room.players).map(p => ({ name: p.name, id: p.id, isHost: p.isHost }))
-    });
+    emitLobbyPlayers(roomCode, room);
   });
 
   // Join Room
-  socket.on('join_room', ({ username, roomCode }) => {
-    const code = roomCode.toUpperCase().trim();
+  socket.on('join_room', (payload) => {
+    if (rateLimited(socket)) return socket.emit('error_msg', { message: '操作太頻繁，請稍後再試。' });
+    const { username, roomCode } = payload || {};
+    const code = typeof roomCode === 'string' ? roomCode.toUpperCase().trim() : '';
     const room = rooms.get(code);
-
-    if (!room) {
-      return socket.emit('error_msg', { message: '找不到該房間號碼！' });
-    }
-
-    if (room.status !== 'lobby') {
-      return socket.emit('error_msg', { message: '遊戲已經開始或已結束！' });
-    }
-
+    if (!room) return socket.emit('error_msg', { message: '找不到該房間號碼！' });
+    if (room.status !== 'lobby') return socket.emit('error_msg', { message: '遊戲已經開始或已結束！' });
     if (Object.keys(room.players).length >= 8) {
       return socket.emit('error_msg', { message: '房間已滿（上限 8 人）！' });
     }
-
-    const player = {
-      id: socket.id,
-      name: username || `玩家 ${Object.keys(room.players).length + 1}`,
-      isHost: false,
-      cash: STARTING_CASH,
-      assets: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
-      cards: { hacker: 0, property_dump: 0, tax_audit: 0, rumor: 0, pump: 0, freeze: 0, insider: 0, shield: 0 },
-      shieldCount: 0,
-      frozenAssets: [],
-      netWorth: STARTING_CASH,
-      locked: false,
-      shopCards: drawShopCards(),
-      boughtCardsThisTurn: [],
-      turnActions: {
-        buy: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
-        sell: { StockA: 0, StockB: 0, StockC: 0, Gold: 0, Oil: 0, RealEstate: 0 },
-        cardsPlayed: []
-      }
-    };
-
-    room.players[socket.id] = player;
+    const player = makePlayer(
+      socket, sanitizeName(username, `玩家 ${Object.keys(room.players).length + 1}`), false);
+    room.players[player.id] = player;
+    room.lastActivityAt = Date.now();
     socket.join(code);
-
     socket.emit('room_joined', {
-      roomCode: code,
-      player,
-      settings: room.settings
+      roomCode: code, player: privatePlayer(player), token: player.token, settings: room.settings
     });
+    emitLobbyPlayers(code, room);
+  });
 
-    io.to(code).emit('room_players_updated', {
-      players: Object.values(room.players).map(p => ({ name: p.name, id: p.id, isHost: p.isHost }))
+  // Reconnect with secret token (seat kept for RECONNECT_GRACE_MS)
+  socket.on('rejoin_room', (payload) => {
+    const { roomCode, token } = payload || {};
+    const code = typeof roomCode === 'string' ? roomCode.toUpperCase().trim() : '';
+    const room = rooms.get(code);
+    const player = room && typeof token === 'string'
+      ? Object.values(room.players).find(p => p.token === token) : null;
+    if (!room || !player) return socket.emit('rejoin_failed', {});
+    if (player.disconnectTimer) {
+      clearTimeout(player.disconnectTimer);
+      player.disconnectTimer = null;
+    }
+    player.socketId = socket.id;
+    room.lastActivityAt = Date.now();
+    socket.join(code);
+    socket.emit('rejoin_state', {
+      roomCode: code, status: room.status, settings: room.settings,
+      round: room.round, market: room.market,
+      events: { active: room.events.active },
+      players: publicPlayers(room), self: privatePlayer(player),
+      timeRemaining: room.timeRemaining,
+      logs: room.logs.length ? room.logs[room.logs.length - 1] : []
     });
+    emitLobbyPlayers(code, room);
+    emitLeaderboard(code, room);
   });
 
   // Start Game
-  socket.on('start_game', ({ roomCode }) => {
+  socket.on('start_game', (payload) => {
+    const roomCode = payload && payload.roomCode;
     const room = rooms.get(roomCode);
     if (!room || room.status !== 'lobby') return;
-
-    // Check if sender is host
-    if (!room.players[socket.id]?.isHost) {
-      return socket.emit('error_msg', { message: '只有房主可以開始遊戲！' });
-    }
+    const me = findPlayerBySocket(room, socket.id);
+    if (!me || !me.isHost) return socket.emit('error_msg', { message: '只有房主可以開始遊戲！' });
 
     room.status = 'playing';
     room.round = 1;
-    
-    // Choose initial active event and next event
+    room.lastActivityAt = Date.now();
     room.events.active = 'normal_market';
     room.events.next = drawRandomEvent('normal_market');
 
-    // Notify room of start
-    io.to(roomCode).emit('game_started', {
+    emitPersonalized(room, 'game_started', (p) => ({
       round: room.round,
       market: room.market,
-      events: room.events,
-      players: Object.values(room.players).map(p => ({
-        id: p.id,
-        name: p.name,
-        cash: p.cash,
-        assets: p.assets,
-        shieldCount: p.shieldCount,
-        frozenAssets: p.frozenAssets,
-        netWorth: p.netWorth,
-        locked: p.locked,
-        shopCards: p.shopCards,
-        boughtCardsThisTurn: p.boughtCardsThisTurn
-      }))
-    });
-
+      events: { active: room.events.active },
+      players: publicPlayers(room),
+      self: privatePlayer(p)
+    }));
     startTurnTimer(roomCode);
   });
 
   // Buy Cards Action (instant deduction)
-  socket.on('buy_card', ({ roomCode, cardType }) => {
+  socket.on('buy_card', (payload) => {
+    const { roomCode, cardType } = payload || {};
     const room = rooms.get(roomCode);
     if (!room || room.status !== 'playing') return;
-
-    const player = room.players[socket.id];
+    const player = findPlayerBySocket(room, socket.id);
     if (!player) return;
-
-    // Check if card is in player's shop choices and not already bought
-    if (!player.shopCards || !player.shopCards.includes(cardType)) {
+    if (player.locked) return socket.emit('error_msg', { message: '本回合已鎖定，無法再買卡！' });
+    if (!CARDS[cardType]) return;
+    if (!player.shopCards.includes(cardType)) {
       return socket.emit('error_msg', { message: '本回合您的商店沒有此卡牌！' });
     }
-    if (player.boughtCardsThisTurn && player.boughtCardsThisTurn.includes(cardType)) {
+    if (player.boughtCardsThisTurn.includes(cardType)) {
       return socket.emit('error_msg', { message: '此卡牌本回合已被您買走！' });
     }
-
     const card = CARDS[cardType];
-    if (!card) return;
-
     if (player.cash < card.cost) {
       return socket.emit('error_msg', { message: '資金不足，無法購買此卡牌！' });
     }
-
-    // Deduct cash and add to inventory
     player.cash -= card.cost;
     player.cards[cardType]++;
-    
-    // Push to bought list for this turn
     player.boughtCardsThisTurn.push(cardType);
-    
-    // Special: Shield card can be consumed/activated instantly to shield count
     if (cardType === 'shield') {
       player.cards.shield--;
       player.shieldCount++;
     }
-
-    // Recalculate net worth immediately (cards don't count towards net worth, so it drops initially, representing capital spent)
     player.netWorth = calculateNetWorth(player, room.market.prices);
-
-    // Send updated client player state
+    room.lastActivityAt = Date.now();
     socket.emit('player_card_bought', {
-      cash: player.cash,
-      cards: player.cards,
-      shieldCount: player.shieldCount,
-      netWorth: player.netWorth,
-      boughtCardsThisTurn: player.boughtCardsThisTurn
+      cash: player.cash, cards: player.cards, shieldCount: player.shieldCount,
+      netWorth: player.netWorth, boughtCardsThisTurn: player.boughtCardsThisTurn
     });
-
-    // Sync room leaderboards
-    io.to(roomCode).emit('leaderboard_updated', {
-      players: Object.values(room.players).map(p => ({
-        id: p.id,
-        name: p.name,
-        cash: p.cash,
-        netWorth: p.netWorth,
-        shieldCount: p.shieldCount,
-        locked: p.locked,
-        assets: p.assets,
-        frozenAssets: p.frozenAssets
-      }))
-    });
+    emitLeaderboard(roomCode, room);
   });
 
   // Lock Actions (Transactions and Cards played)
-  socket.on('lock_turn', ({ roomCode, buyActions, sellActions, cardsPlayed }) => {
+  socket.on('lock_turn', (payload) => {
+    const { roomCode, buyActions, sellActions, cardsPlayed } = payload || {};
     const room = rooms.get(roomCode);
     if (!room || room.status !== 'playing') return;
-
-    const player = room.players[socket.id];
+    const player = findPlayerBySocket(room, socket.id);
     if (!player) return;
+    if (player.locked) return socket.emit('error_msg', { message: '本回合已鎖定，不能重複送出！' });
 
-    // Validate turn actions
-    player.turnActions.buy = buyActions || {};
-    player.turnActions.sell = sellActions || {};
-    
-    // Validate card usage and deduct from inventory
+    const cleanQty = (obj) => {
+      const out = {};
+      for (const key in ASSETS) {
+        const v = obj && typeof obj === 'object' ? obj[key] : 0;
+        out[key] = (typeof v === 'number' && Number.isInteger(v) && v > 0)
+          ? Math.min(v, 100000) : 0;
+      }
+      return out;
+    };
+    player.turnActions.buy = cleanQty(buyActions);
+    player.turnActions.sell = cleanQty(sellActions);
+
     const validatedCardsPlayed = [];
-    if (cardsPlayed && Array.isArray(cardsPlayed)) {
-      cardsPlayed.forEach(cardUse => {
+    if (Array.isArray(cardsPlayed)) {
+      for (const cardUse of cardsPlayed.slice(0, 20)) {
+        if (!cardUse || typeof cardUse !== 'object') continue;
         const { cardType, targetPlayerId, targetAsset } = cardUse;
-        if (player.cards[cardType] > 0) {
-          player.cards[cardType]--;
-          validatedCardsPlayed.push({ cardType, targetPlayerId, targetAsset });
-        }
-      });
+        if (!CARDS[cardType] || cardType === 'insider' || cardType === 'shield') continue;
+        if (!(player.cards[cardType] > 0)) continue;
+        const needsPlayer = ['hacker', 'tax_audit', 'freeze'].includes(cardType);
+        const needsAsset = ['rumor', 'pump', 'freeze'].includes(cardType);
+        if (needsPlayer && (!room.players[targetPlayerId] || targetPlayerId === player.id)) continue;
+        if (needsAsset && !ASSETS[targetAsset]) continue;
+        player.cards[cardType]--;
+        validatedCardsPlayed.push({
+          cardType,
+          targetPlayerId: needsPlayer ? targetPlayerId : null,
+          targetAsset: needsAsset ? targetAsset : null
+        });
+      }
     }
     player.turnActions.cardsPlayed = validatedCardsPlayed;
     player.locked = true;
+    room.lastActivityAt = Date.now();
 
-    // Acknowledge player
-    socket.emit('turn_locked', {
-      cards: player.cards,
-      locked: true
-    });
+    socket.emit('turn_locked', { cards: player.cards, locked: true });
+    io.to(roomCode).emit('player_locked_status', { playerId: player.id, locked: true });
 
-    // Notify room of player lock status
-    io.to(roomCode).emit('player_locked_status', {
-      playerId: socket.id,
-      locked: true
-    });
-
-    // Check if everyone is locked
-    const allLocked = Object.values(room.players).every(p => p.locked);
-    if (allLocked) {
+    const connected = Object.values(room.players).filter(p => p.socketId);
+    if (connected.length > 0 && connected.every(p => p.locked)) {
       resolveTurn(roomCode);
     }
   });
 
-  // Get Next Event Insider Peek
-  socket.on('use_insider_card', ({ roomCode }) => {
+  // Insider card: the ONLY way to peek at the next event. It may be fake
+  // news, but the player is not told whether it is.
+  socket.on('use_insider_card', (payload) => {
+    const roomCode = payload && payload.roomCode;
     const room = rooms.get(roomCode);
     if (!room || room.status !== 'playing') return;
-
-    const player = room.players[socket.id];
+    const player = findPlayerBySocket(room, socket.id);
     if (!player) return;
-
-    if (player.cards.insider > 0) {
-      player.cards.insider--;
-      
-      const realEventKey = room.events.next;
-      let displayEventKey = realEventKey;
-      let isFake = false;
-
-      // 65% chance of correct forecast, 35% chance of incorrect/opposite fake news
-      if (Math.random() > 0.65) {
-        isFake = true;
-        // Map natural opposites, or fall back to a random other event
-        const opposites = {
-          housing_boom: 'housing_crash',
-          housing_crash: 'housing_boom',
-          financial_crisis: 'tech_breakthrough',
-          tech_breakthrough: 'financial_crisis',
-          normal_market: 'financial_crisis'
-        };
-        
-        let fakeKey = opposites[realEventKey];
-        if (!fakeKey || !EVENTS[fakeKey]) {
-          const allKeys = Object.keys(EVENTS).filter(k => k !== realEventKey);
-          fakeKey = allKeys[Math.floor(Math.random() * allKeys.length)];
-        }
-        displayEventKey = fakeKey;
-      }
-
-      const displayEventName = EVENTS[displayEventKey].name;
-      const displayEventDesc = EVENTS[displayEventKey].desc;
-
-      socket.emit('insider_info_revealed', {
-        cards: player.cards,
-        nextEvent: {
-          key: displayEventKey,
-          name: displayEventName,
-          desc: displayEventDesc,
-          isFake: isFake
-        }
-      });
-    } else {
-      socket.emit('error_msg', { message: '您沒有內線交易卡！' });
+    if (player.locked) return socket.emit('error_msg', { message: '本回合已鎖定，無法再使用卡牌！' });
+    if (!(player.cards.insider > 0)) {
+      return socket.emit('error_msg', { message: '您沒有內線交易卡！' });
     }
+    player.cards.insider--;
+    const realEventKey = room.events.next;
+    let displayEventKey = realEventKey;
+    if (Math.random() > 0.65) {
+      const opposites = {
+        housing_boom: 'housing_crash', housing_crash: 'housing_boom',
+        financial_crisis: 'tech_breakthrough', tech_breakthrough: 'financial_crisis',
+        normal_market: 'financial_crisis'
+      };
+      let fakeKey = opposites[realEventKey];
+      if (!fakeKey || !EVENTS[fakeKey]) {
+        const allKeys = Object.keys(EVENTS).filter(k => k !== realEventKey);
+        fakeKey = allKeys[Math.floor(Math.random() * allKeys.length)];
+      }
+      displayEventKey = fakeKey;
+    }
+    socket.emit('insider_info_revealed', {
+      cards: player.cards,
+      nextEvent: {
+        key: displayEventKey,
+        name: EVENTS[displayEventKey].name,
+        desc: EVENTS[displayEventKey].desc
+      }
+    });
   });
 
-  // Client Disconnect
+  // Disconnect: keep the seat for a grace period so the player can rejoin.
   socket.on('disconnect', () => {
-    console.log(`User disconnected: ${socket.id}`);
-    
-    // Find room the player was in
     for (const [roomCode, room] of rooms.entries()) {
-      if (room.players[socket.id]) {
-        const isHost = room.players[socket.id].isHost;
-        delete room.players[socket.id];
-
+      const player = findPlayerBySocket(room, socket.id);
+      if (!player) continue;
+      player.socketId = null;
+      emitLobbyPlayers(roomCode, room);
+      emitLeaderboard(roomCode, room);
+      player.disconnectTimer = setTimeout(() => {
+        delete room.players[player.id];
         if (Object.keys(room.players).length === 0) {
-          // If empty room, delete room and clear timer
           if (room.turnTimer) clearInterval(room.turnTimer);
           rooms.delete(roomCode);
-          console.log(`Room ${roomCode} deleted because it's empty.`);
-        } else {
-          // Reassign host if the host disconnected
-          if (isHost) {
-            const firstRemainingId = Object.keys(room.players)[0];
-            room.players[firstRemainingId].isHost = true;
-          }
-
-          io.to(roomCode).emit('room_players_updated', {
-            players: Object.values(room.players).map(p => ({ name: p.name, id: p.id, isHost: p.isHost }))
-          });
-
-          io.to(roomCode).emit('leaderboard_updated', {
-            players: Object.values(room.players).map(p => ({
-              id: p.id,
-              name: p.name,
-              cash: p.cash,
-              netWorth: p.netWorth,
-              shieldCount: p.shieldCount,
-              locked: p.locked,
-              assets: p.assets,
-              frozenAssets: p.frozenAssets
-            }))
-          });
-
-          // Check if game was running, and if the disconnect makes all remaining players locked
-          if (room.status === 'playing') {
-            const allLocked = Object.values(room.players).every(p => p.locked);
-            if (allLocked) {
-              resolveTurn(roomCode);
-            }
-          }
+          return;
         }
-        break;
+        if (player.isHost) {
+          const next = Object.values(room.players).find(p => p.socketId)
+            || Object.values(room.players)[0];
+          if (next) next.isHost = true;
+        }
+        emitLobbyPlayers(roomCode, room);
+        emitLeaderboard(roomCode, room);
+      }, RECONNECT_GRACE_MS);
+      // If everyone still connected has locked, don't stall the round.
+      if (room.status === 'playing') {
+        const connected = Object.values(room.players).filter(p => p.socketId);
+        if (connected.length > 0 && connected.every(p => p.locked)) {
+          resolveTurn(roomCode);
+        }
       }
+      break;
     }
   });
 });
+
+// Room TTL cleanup: drop game-over rooms after 30 min, idle rooms after 2 h.
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, room] of rooms.entries()) {
+    const expired = (room.gameOverAt && now - room.gameOverAt > 30 * 60 * 1000)
+      || (now - room.lastActivityAt > 2 * 60 * 60 * 1000);
+    if (expired) {
+      if (room.turnTimer) clearInterval(room.turnTimer);
+      for (const p of Object.values(room.players)) {
+        if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+      }
+      rooms.delete(code);
+    }
+  }
+  for (const [ip, arr] of rateBuckets.entries()) {
+    if (!arr.length || now - arr[arr.length - 1] > 60000) rateBuckets.delete(ip);
+  }
+}, 5 * 60 * 1000).unref();
 
 // Start listening
 server.listen(PORT, () => {
