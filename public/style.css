@@ -1739,3 +1739,38 @@ body {
   color: #38bdf8 !important;
   text-shadow: 0 0 8px rgba(56, 189, 248, 0.5);
 }
+
+/* ===== Mobile layout (phones) ===== */
+@media (max-width: 768px) {
+  .app-container { padding: 8px; }
+  .game-header { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+  .game-body-grid { grid-template-columns: 1fr; gap: 10px; }
+  /* Leaderboard collapses to a horizontal strip */
+  .game-sidebar { padding: 12px; gap: 10px; }
+  .leaderboard-container {
+    flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    max-height: none; padding-bottom: 4px;
+  }
+  .leaderboard-item { flex: 0 0 auto; min-width: 140px; }
+  .my-status-card { margin-top: 0; }
+  /* Market table: allow horizontal scroll, bigger touch targets */
+  .table-wrapper { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .market-table th, .market-table td { padding: 8px 6px; font-size: 0.82rem; }
+  .trade-controls { min-width: 300px; flex-wrap: wrap; }
+  .trade-btn { height: 44px; min-width: 44px; font-size: 0.8rem; padding: 0 8px; }
+  .trade-qty-input { width: 56px; height: 44px; font-size: 1rem; }
+  .btn, .btn-buy-card, .btn-attack, .tab-btn { min-height: 44px; }
+  .chart-container { min-height: 180px; }
+  .game-footer { grid-template-columns: 1fr; height: auto; }
+  .logs-panel { max-height: 140px; }
+  /* Lock button pinned to bottom of the viewport */
+  .action-panel {
+    position: sticky; bottom: 0; z-index: 50;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+  .action-buttons { display: flex; gap: 8px; }
+  #btn-lock-turn { flex: 1; min-height: 52px; font-size: 1rem; }
+  #btn-reset-actions { min-height: 52px; }
+  .lobby-card-grid { grid-template-columns: 1fr; }
+  input, select { font-size: 16px; } /* prevent iOS focus zoom */
+}

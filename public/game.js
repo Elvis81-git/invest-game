@@ -1,13 +1,68 @@
 // Investment Clash - Client Logic
 
 const socket = io({
-  transports: ['websocket']
+  transports: ['polling', 'websocket']
 });
 
 // 監聽伺服器連線狀態，方便除錯與提示玩家
+const SESSION_KEY = 'invest-game-session';
+function saveSession(roomCode, token, username) {
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify({ roomCode, token, username })); } catch (e) {}
+}
+function clearSession() {
+  try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+}
+
 socket.on('connect', () => {
   console.log('Successfully connected to game server.');
-  showNotification('已成功連線至後端遊戲伺服器！', 'success');
+  // Try to resume a previous seat (disconnect / page refresh).
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (e) {}
+  if (saved && saved.roomCode && saved.token && !localState.roomCode) {
+    localState.username = saved.username || '';
+    socket.emit('rejoin_room', { roomCode: saved.roomCode, token: saved.token });
+  }
+});
+
+socket.on('rejoin_failed', () => { clearSession(); });
+
+socket.on('rejoin_state', (state) => {
+  localState.roomCode = state.roomCode;
+  localState.selfId = state.self.id;
+  localState.isHost = state.self.isHost;
+  localState.username = state.self.name;
+  summaryTarget.innerText = formatMoney(state.settings.targetNetWorth);
+  summaryRounds.innerText = `${state.settings.maxRounds} 回合`;
+  summaryTimer.innerText = `${state.settings.turnDuration} 秒`;
+  maxRoundsNumber.innerText = state.settings.maxRounds;
+  if (state.status === 'lobby') {
+    setupWaitingRoom(state.roomCode, state.self, state.settings);
+    showNotification('已回到房間大廳！', 'success');
+    return;
+  }
+  if (state.status !== 'playing') { clearSession(); return; }
+  lobbyScreen.classList.add('hidden');
+  gameScreen.classList.remove('hidden');
+  localState.round = state.round;
+  localState.marketPrices = state.market.prices;
+  localState.marketHistory = state.market.history;
+  localState.locked = !!state.self.locked;
+  updateLocalPlayerState(state.self);
+  updateGlobalSettingsUI(state.events);
+  updateLeaderboard(state.players);
+  updateMarketTable();
+  drawPriceChart(localState.selectedAssetKey);
+  updateCardsShopUI();
+  updateInventoryUI();
+  updateTargetSelectors(state.players);
+  calculateProjectedSummary();
+  if (localState.locked) {
+    disableTradingInputs(true);
+    btnResetActions.disabled = true;
+    btnLockTurn.classList.add('hidden');
+    lockedMsg.classList.remove('hidden');
+  }
+  showNotification('已重新連線，回到遊戲！', 'success');
 });
 
 socket.on('disconnect', () => {
@@ -44,6 +99,7 @@ const CARD_DATA = {
 // Local Client State
 let localState = {
   roomCode: '',
+  selfId: '',
   isHost: false,
   username: '',
   cash: 0,
@@ -227,13 +283,17 @@ btnStartGame.addEventListener('click', () => {
 });
 
 // Socket room callbacks
-socket.on('room_created', ({ roomCode, player, settings }) => {
+socket.on('room_created', ({ roomCode, player, token, settings }) => {
   showNotification('成功創建房間！', 'success');
+  localState.selfId = player.id;
+  saveSession(roomCode, token, player.name);
   setupWaitingRoom(roomCode, player, settings);
 });
 
-socket.on('room_joined', ({ roomCode, player, settings }) => {
+socket.on('room_joined', ({ roomCode, player, token, settings }) => {
   showNotification('成功加入房間！', 'success');
+  localState.selfId = player.id;
+  saveSession(roomCode, token, player.name);
   setupWaitingRoom(roomCode, player, settings);
 });
 
@@ -266,6 +326,7 @@ function setupWaitingRoom(roomCode, player, settings) {
   summaryTarget.innerText = formatMoney(settings.targetNetWorth);
   summaryRounds.innerText = `${settings.maxRounds} 回合`;
   summaryTimer.innerText = `${settings.turnDuration} 秒`;
+  maxRoundsNumber.innerText = settings.maxRounds;
 
   if (player.isHost) {
     btnStartGame.classList.remove('hidden');
@@ -283,7 +344,7 @@ socket.on('error_msg', ({ message }) => {
 // ==========================================
 // GAME START & TURNS
 // ==========================================
-socket.on('game_started', ({ round, market, events, players }) => {
+socket.on('game_started', ({ round, market, events, players, self }) => {
   showNotification('遊戲開始！祝您投資順利！', 'success');
   
   lobbyScreen.classList.add('hidden');
@@ -293,8 +354,7 @@ socket.on('game_started', ({ round, market, events, players }) => {
   localState.marketPrices = market.prices;
   localState.marketHistory = market.history;
   
-  // Find self in players list
-  const self = players.find(p => p.id === socket.id);
+  if (self) localState.selfId = self.id;
   if (self) {
     updateLocalPlayerState(self);
   }
@@ -421,7 +481,7 @@ function updateLeaderboard(players) {
   
   leaderboardList.innerHTML = '';
   sorted.forEach((p, index) => {
-    const isSelf = p.id === socket.id;
+    const isSelf = p.id === localState.selfId;
     
     const div = document.createElement('div');
     div.className = `leaderboard-item ${isSelf ? 'is-me' : ''}`;
@@ -505,7 +565,7 @@ socket.on('player_locked_status', ({ playerId, locked }) => {
 function updateTargetSelectors(players) {
   targetPlayerSelect.innerHTML = '';
   players.forEach(p => {
-    if (p.id !== socket.id) {
+    if (p.id !== localState.selfId) {
       const opt = document.createElement('option');
       opt.value = p.id;
       opt.innerText = p.name;
@@ -1154,15 +1214,14 @@ function showPlayerAssetsModal(targetPlayerId) {
 // ==========================================
 // ROUND RESOLUTION
 // ==========================================
-socket.on('round_start', ({ round, market, events, players, logs }) => {
+socket.on('round_start', ({ round, market, events, players, self, logs }) => {
   localState.round = round;
   localState.marketPrices = market.prices;
   localState.marketHistory = market.history;
   localState.locked = false;
   localState.queuedCards = [];
 
-  // Find self
-  const self = players.find(p => p.id === socket.id);
+  if (self) localState.selfId = self.id;
   if (self) {
     updateLocalPlayerState(self);
   }
@@ -1382,13 +1441,36 @@ socket.on('game_over', ({ round, winners, finalPlayers, logs }) => {
       profile = simplifiedNames[maxAssetKey] || maxAssetKey;
     }
 
-    tr.innerHTML = `
-      <td>${idx + 1}</td>
-      <td><strong>${p.name}</strong></td>
-      <td><span class="text-accent">${formatMoney(p.netWorth)}</span></td>
-      <td>${formatMoney(p.cash)}</td>
-      <td><span class="my-badge" style="background:rgba(255,255,255,0.05); color:white; border-color:transparent;">${profile}</span></td>
-    `;
+    // Build cells with innerText so player names can never inject HTML.
+    const cells = [
+      String(idx + 1),
+      p.name,
+      formatMoney(p.netWorth),
+      formatMoney(p.cash),
+      profile
+    ];
+    cells.forEach((text, cellIdx) => {
+      const td = document.createElement('td');
+      if (cellIdx === 1) {
+        const strong = document.createElement('strong');
+        strong.innerText = text;
+        td.appendChild(strong);
+      } else if (cellIdx === 2) {
+        const span = document.createElement('span');
+        span.className = 'text-accent';
+        span.innerText = text;
+        td.appendChild(span);
+      } else if (cellIdx === 4) {
+        const span = document.createElement('span');
+        span.className = 'my-badge';
+        span.style.cssText = 'background:rgba(255,255,255,0.05); color:white; border-color:transparent;';
+        span.innerText = text;
+        td.appendChild(span);
+      } else {
+        td.innerText = text;
+      }
+      tr.appendChild(td);
+    });
     finalRankingsTbody.appendChild(tr);
   });
 
@@ -1457,6 +1539,6 @@ btnToggleChartZoom.addEventListener('click', () => {
 });
 
 btnReturnLobby.addEventListener('click', () => {
-  // Reload page to return to fresh lobby
+  clearSession();
   window.location.reload();
 });
